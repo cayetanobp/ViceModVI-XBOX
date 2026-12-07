@@ -48,7 +48,7 @@ PS5 and PC game assets still need their own format profiles and platform tests.
 
 | Step | What ViceModVI does |
 | --- | --- |
-| **Open** | Use **Open file** for one `.rpf` or `.ttpf`, or **Open folder** to catalog both types together. The viewer loads vicemodvi-catalog.json from the root when present. If the installation folder was moved or renamed, the viewer resolves the catalog paths under the selected folder and checks the source fingerprints. The viewer reuses cached source indexes when the file size, timestamp, and sampled bytes still match. |
+| **Open** | Use **Open file** for one `.rpf` or `.ttpf`, or **Open folder** to catalog both types together. The viewer loads vicemodvi-catalog.json from the root when present and checks each source against it without reindexing (see [Reopening a changed folder](#reopening-a-changed-folder)). If the installation folder was moved or renamed, the viewer resolves the catalog paths under the selected folder. The viewer reuses cached source indexes when the file size, timestamp, and sampled bytes still match. |
 | **Trace** | Select a mesh and material. When the viewer confirms a diffuse texture by its native key, **View linked texture** jumps to that entry, including in another open archive or pool. The catalog keeps source locators and distinguishes recovered names from aliases. |
 | **Preview and export** | Inspect the texture and its available mips or preview a static model with its resolved diffuse image. The inspector can select a texture candidate and export OBJ, DDS, or a transparent PNG of the selected mesh UVs. Right-click for more export options. DDS retains the available format and mips, PNG saves the decoded image, and OBJ includes geometry and available UVs. |
 | **Edit a texture** | Use **Import replacement…** to import an image and toggle **Original** and **Replacement**. Select **Confirm** to save the texture for future previews, or **Revert replacement** to discard the pending edit. Saved replacements live in `.vicemodvi-textures` beside the source archives. Use the CLI when you need a verified archive copy. |
@@ -99,6 +99,53 @@ To measure an uncached CLI scan, use `catalog OUTPUT --fresh INPUT`.
 Folders are indexed in parallel, one source per worker, and the model and
 texture candidates of each RPF are validated in parallel batches. Catalog
 JSON and `.vmp` files written by the C# build still load.
+
+### Reopening a changed folder
+
+**Open folder** on a root with `vicemodvi-catalog.json` reuses that catalog.
+Each source gets the quick check: length, modified time, and a SHA-256 of eight
+4 KiB sampled blocks. Unchanged sources are used as they are. The status bar
+link **Catalog sources** opens a report of changed, new, and missing sources.
+Their entries show **Awaiting validation** and are not read until the source
+is refreshed or verified. Every other entry stays available.
+
+Changed sources are refreshed one at a time in the background:
+
+| Source | Refresh | Bytes read |
+| --- | --- | --- |
+| TTPF pool | Reads the RDS5 chunk table and ETPF texture tables. Pool entries are addressed by native index, so no texture data is needed. The full SHA-256 stays pending until **Verify full SHA-256**. | Tables only |
+| RPF9 or TTPF copy written by ViceModVI | Uses the change journal the writer recorded (below). For an RPF9 copy, the rewritten ranges must match their recorded SHA-256, and only the named dictionaries are revalidated. The full SHA-256 comes from the journal. | Changed entries, read-ahead, and sampled blocks |
+| RPF9 archive changed by another tool | Not possible: RPF9 stores no per-entry checksums and its directory is not decoded, so the changed bytes cannot be located. The report explains this and offers **Reindex** for that one archive, with progress and **Cancel**. | Whole source |
+
+A modified time that changed while the length and sampled blocks match is
+reported separately, because sampling can miss an edit elsewhere in the file.
+**Verify full SHA-256** reads that one source and either confirms its entries
+or marks it changed. Writers that need certainty (`write-pool-copy`,
+`write-rpf-copy`) refuse a source whose full SHA-256 is pending.
+
+Refreshed sources replace their entries in one step. The catalog in memory and
+`vicemodvi-catalog.json` change only when the whole refresh succeeds; a
+canceled or failed refresh leaves both untouched. Afterwards, the viewer
+reloads the open model, so its texture links resolve against the refreshed
+entries. Missing sources stay listed so that their entries return when the
+file does.
+
+**Change journals.** `write-rpf-copy` and `write-pool-copy` record the changed
+entries, the rewritten byte ranges with their SHA-256 before and after, and the
+fingerprints of the source and the copy. Journals are stored under
+`%LOCALAPPDATA%\ViceModVI\change-journal`, keyed by the copy's length and
+sampled hash, so a copy moved over the original still finds its journal. They
+hold identifiers, offsets, and hashes only. Set `VICEMODVI_DATA_DIR` to use
+another folder for journals and index caches.
+
+The CLI runs the same check. It saves the catalog only when every requested
+step succeeds, and reports bytes read per source:
+
+```powershell
+& $cli reconcile $folder                       # report only
+& $cli reconcile $folder --refresh             # partial refresh where possible
+& $cli reconcile $folder --verify --reindex    # full checks and per-source reindex
+```
 
 ### Model reader
 
@@ -269,6 +316,11 @@ Get-FileHash $edited, (Join-Path $out 'rpf-reopened.dds')
 Expect matching hashes for the edited and re-exported DDS. Passing the untouched
 DDS to `write-rpf-copy` with a fresh destination reproduces the original archive
 SHA-256. The copy preserves the archive size and directory bytes.
+
+The output names the recorded `changeJournal`. To measure a partial refresh,
+put the copy in place of the original in a folder with a saved catalog and run
+`& $cli reconcile $folder --refresh`. The step's `refresh.bytesRead` counts the
+sampled blocks, the rewritten ranges, and the revalidated dictionary.
 
 </details>
 

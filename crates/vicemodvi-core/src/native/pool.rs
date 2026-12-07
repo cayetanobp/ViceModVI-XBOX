@@ -141,6 +141,9 @@ pub(crate) mod word {
 #[derive(Clone, Debug)]
 pub struct PoolIndex {
     pub info: PoolInfo,
+    /// Bytes [`PoolIndex::read`] took from the source: the RDS5 header and
+    /// chunk table plus the ETPF tables. Texture data is not read.
+    pub metadata_bytes: i64,
     pub(crate) chunks: Vec<Chunk>,
     surfaces: Vec<Option<Surface>>,
 }
@@ -262,7 +265,8 @@ impl PoolIndex {
             surfaces.push(surface);
         }
         let info = PoolInfo { source_path: path, source_length: file_size, virtual_size, version: ETPF_VERSION as i32, textures };
-        Ok(Self { info, chunks, surfaces })
+        let metadata_bytes = 24 + table_bytes + 16 + area + count * 32;
+        Ok(Self { info, metadata_bytes, chunks, surfaces })
     }
 
     /// The texture and surface at `index`, if it can be exported.

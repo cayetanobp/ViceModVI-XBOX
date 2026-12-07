@@ -9,8 +9,9 @@
 use std::{
     collections::HashSet,
     fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
+    io::{self, BufReader, Read, Seek, SeekFrom},
     path::Path,
+    sync::atomic::{AtomicI64, Ordering},
 };
 
 use super::{
@@ -54,20 +55,41 @@ pub struct Recovered<T> {
     pub content: T,
 }
 
+/// A file that adds every byte it returns to a shared counter, so callers
+/// can report how much of a large archive a scan actually read.
+struct Counted<'a> {
+    file: File,
+    read: &'a AtomicI64,
+}
+
+impl Read for Counted<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.file.read(buffer)?;
+        self.read.fetch_add(count as i64, Ordering::Relaxed);
+        Ok(count)
+    }
+}
+
+impl Seek for Counted<'_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.file.seek(position)
+    }
+}
+
 /// Reads a scan's members and enforces the shared limits.
 struct Scanner<'a> {
-    file: BufReader<File>,
+    file: BufReader<Counted<'a>>,
     length: i64,
     cancel: &'a Cancel,
 }
 
 impl Scanner<'_> {
-    fn open<'a>(path: &Path, length: i64, cancel: &'a Cancel) -> Result<Scanner<'a>> {
+    fn open<'a>(path: &Path, length: i64, cancel: &'a Cancel, read: &'a AtomicI64) -> Result<Scanner<'a>> {
         let file = File::open(path)?;
         if file.metadata()?.len() as i64 != length {
             return Err(Error::io("The archive changed while it was being opened."));
         }
-        Ok(Scanner { file: BufReader::with_capacity(64 * 1024, file), length, cancel })
+        Ok(Scanner { file: BufReader::with_capacity(64 * 1024, Counted { file, read }), length, cancel })
     }
 
     /// Resources start after 16 zero bytes.
@@ -132,10 +154,15 @@ fn file_safe(name: &str) -> String {
 
 /// Validates drawable and fragment resources at the candidate offsets.
 pub fn recover_models(path: &Path, length: i64, candidates: &[i64], cancel: &Cancel) -> Result<Vec<Recovered<Model>>> {
+    recover_models_counted(path, length, candidates, cancel, &AtomicI64::new(0))
+}
+
+/// [`recover_models`] that adds the bytes read from `path` to `read`.
+pub fn recover_models_counted(path: &Path, length: i64, candidates: &[i64], cancel: &Cancel, read: &AtomicI64) -> Result<Vec<Recovered<Model>>> {
     if candidates.len() > MAX_CANDIDATES {
         return Err(Error::argument("Too many candidate offsets."));
     }
-    let mut scanner = Scanner::open(path, length, cancel)?;
+    let mut scanner = Scanner::open(path, length, cancel, read)?;
     let (mut found, mut seen, mut spent) = (Vec::new(), HashSet::new(), 0i64);
     for &at in candidates {
         cancel.check()?;
@@ -226,10 +253,21 @@ fn split_model(members: &[Member], total: i64, cancel: &Cancel) -> Result<(Optio
 
 /// Validates standalone texture dictionaries at the candidate offsets.
 pub fn recover_dictionaries(path: &Path, length: i64, candidates: &[i64], cancel: &Cancel) -> Result<Vec<Recovered<Dictionary>>> {
+    recover_dictionaries_counted(path, length, candidates, cancel, &AtomicI64::new(0))
+}
+
+/// [`recover_dictionaries`] that adds the bytes read from `path` to `read`.
+pub fn recover_dictionaries_counted(
+    path: &Path,
+    length: i64,
+    candidates: &[i64],
+    cancel: &Cancel,
+    read: &AtomicI64,
+) -> Result<Vec<Recovered<Dictionary>>> {
     if candidates.len() > MAX_CANDIDATES {
         return Err(Error::argument("Too many candidate offsets."));
     }
-    let mut scanner = Scanner::open(path, length, cancel)?;
+    let mut scanner = Scanner::open(path, length, cancel, read)?;
     let (mut found, mut seen) = (Vec::new(), HashSet::new());
     for &at in candidates {
         cancel.check()?;

@@ -115,14 +115,35 @@ pub fn dictionary() -> (Vec<u8>, Vec<u8>) {
 /// Minimal 9FPR archive holding one segmented texture dictionary.
 pub fn archive() -> Vec<u8> {
     let (system, graphics) = dictionary();
+    archive_with(&system, &graphics)
+}
+
+/// [`archive`] with incompressible texture data, so an edited texture
+/// recompresses to the original packed size.
+pub fn noisy_archive() -> Vec<u8> {
+    let (system, graphics) = dictionary();
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let noise: Vec<u8> = graphics
+        .iter()
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as u8
+        })
+        .collect();
+    archive_with(&system, &noise)
+}
+
+fn archive_with(system: &[u8], graphics: &[u8]) -> Vec<u8> {
     let mut file = vec![0u8; 4096 + 16];
     file[..4].copy_from_slice(b"9FPR");
     for (at, value) in [(4usize, 608u32), (8, 576), (12, 128)] {
         file[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
-    file.extend_from_slice(&zlib(&system));
+    file.extend_from_slice(&zlib(system));
     file.resize(file.len().next_multiple_of(16), 0);
-    file.extend_from_slice(&zlib(&graphics));
+    file.extend_from_slice(&zlib(graphics));
     file.resize(file.len().next_multiple_of(16) + 4096, 0);
     file
 }

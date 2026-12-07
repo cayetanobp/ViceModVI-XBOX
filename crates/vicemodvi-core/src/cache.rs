@@ -23,7 +23,12 @@ struct Snapshot {
     assets: Vec<Asset>,
 }
 
-fn data_folder() -> Option<PathBuf> {
+/// Local application data folder: `%VICEMODVI_DATA_DIR%` when set, else
+/// `%LOCALAPPDATA%`, `$XDG_DATA_HOME` or `~/.local/share`.
+pub(crate) fn data_folder() -> Option<PathBuf> {
+    if let Some(folder) = std::env::var_os("VICEMODVI_DATA_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(folder));
+    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         return Some(PathBuf::from(local));
     }

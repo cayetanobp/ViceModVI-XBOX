@@ -107,10 +107,61 @@ the viewer resolves the saved paths under the selected root and checks the
 source fingerprints. A scan without a saved catalog reuses valid per-source
 index caches.
 
+**Reopening a changed folder.** Opening a folder checks each source against
+the saved catalog with length, modified time, and sampled SHA-256, and reuses
+unchanged sources without reindexing. Changed, new, and missing sources are
+reported, and their entries wait for validation. Changed sources refresh one at
+a time in the background: TTPF pools from their RDS5 and ETPF tables, and
+copies written by ViceModVI from a change journal that records the changed
+entries, the rewritten ranges with before and after SHA-256, and both
+fingerprints. An RPF9 archive changed by another tool has no per-entry
+checksums, so the viewer explains why and offers a cancellable reindex of that
+archive. **Verify full SHA-256** runs on one source. A refresh is applied and
+saved only when it completes. [Details](README.md#reopening-a-changed-folder)
+
+**Evidence (synthetic).** `cargo test -p vicemodvi-core --test reconcile` and
+`cargo test -p vicemodvi-cli`:
+
+- An unchanged three-source folder reopened with only the sampled reads (at most
+  32 KiB per source) and the same entries.
+- Replacing the diffuse texture of a model in its pool marked only that pool
+  changed. Its tables refresh kept the other sources byte-identical in the
+  catalog, the model link resolved to the same entry, and the entry read the
+  new texture. Verifying the pool recorded a full SHA-256 that the writers accept.
+- A dictionary edit in a 33.5 MB archive missed every sampled block, so only
+  the modified time changed. Without a journal, the refresh was refused with the
+  reason. With the `write-rpf-copy` journal, the refresh read 303,115 bytes and
+  produced the same entries as a full rescan.
+- A canceled reindex returned no result, and the catalog stayed unchanged.
+
+**Evidence (Xbox Series 1.0.2.1).** `reconcile` on the installation root with
+its saved catalog reported 79 of 79 sources unchanged and one new file. It read
+2,518,416 bytes in about 3 seconds, at most 32,768 bytes per source, including
+the 76,155,065,056-byte `levels.rpf`. Nothing was saved, and every file in the
+folder kept its length and modified time.
+
+For a partial refresh on a real archive, `write-rpf-copy` applied the
+[MF-06](#mf-06--rpf9-writing-and-distribution) one-bit edit of
+`dictionary:680010:texture:0` to a copy of the 1,295,760,752-byte
+`core_restofworld.rpf` in a separate folder. The folder's catalog described
+the original. The copy's SHA-256 was `17D09D96…B180`, as in MF-06. The sampled
+blocks missed the edit, so the report showed only a new modified time. Without
+the journal, `--refresh` was refused with the reason and the catalog stayed
+unchanged. With the journal, it read 294,948 bytes in 0.07 seconds and
+revalidated one dictionary and its two textures. The re-exported DDS matched the
+edited DDS. All 1,245 entries and the fingerprint matched a full `--fresh`
+rescan of the copy, which read the whole file in 7.4 seconds. Reopening reported
+the source unchanged.
+
+**Pending.** Repeat the partial refresh on an archive tens of gigabytes in size
+(for example `levels.rpf`), which needs free space for a full copy. TTPF pools
+changed by other tools do not identify which entries' pixels changed, because
+the catalog stores no per-chunk checksums yet.
+
 **Follow-up.** Detect the platform and build from the installation manifest.
-Refresh changed containers in an existing saved catalog while reusing unchanged
-entries. Track reader versions so new format support can revisit unclassified
-ranges without rescanning every container.
+Track reader versions so new format support can revisit unclassified ranges
+without rescanning every container. Record per-chunk checksums of TTPF pools so
+an external pool edit can name the changed entries.
 
 
 ## MF-09 · Import a prebuilt index by platform and build

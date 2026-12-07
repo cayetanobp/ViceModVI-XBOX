@@ -3796,9 +3796,11 @@ name = "vicemodvi-desktop"
 version = "0.2.0"
 dependencies = [
  "eframe",
+ "flate2",
  "glam",
  "image",
  "rfd",
+ "tempfile",
  "vicemodvi-core",
 ]
 

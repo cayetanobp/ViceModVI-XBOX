@@ -8,7 +8,9 @@ use std::{path::Path, process::Command};
 use serde_json::Value;
 
 fn run(args: &[&str]) -> (i32, Value, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_vicemodvi")).args(args).output().unwrap();
+    // Keep index caches and change journals out of the real data folder.
+    let data = std::env::temp_dir().join("vicemodvi-cli-tests");
+    let output = Command::new(env!("CARGO_BIN_EXE_vicemodvi")).env("VICEMODVI_DATA_DIR", &data).args(args).output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let json = serde_json::from_str(&stdout).unwrap_or(Value::Null);
@@ -84,4 +86,37 @@ fn catalog_list_export_and_pool_copy() {
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(plan["output"]["width"], 64);
     assert!(converted.exists());
+}
+
+#[test]
+fn reconcile_refreshes_only_the_changed_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("game");
+    std::fs::create_dir(&folder).unwrap();
+    let changed = folder.join("heads.ttpf");
+    std::fs::write(&changed, support::pool(&[(64, 64, 28, 7, 0x1111)])).unwrap();
+    std::fs::write(folder.join("props.ttpf"), support::pool(&[(64, 64, 28, 7, 0x2222)])).unwrap();
+    let saved = folder.join("vicemodvi-catalog.json");
+    let (code, _, stderr) = run(&["catalog", text(&saved), "--fresh", text(&folder)]);
+    assert_eq!(code, 0, "{stderr}");
+
+    let (code, report, stderr) = run(&["reconcile", text(&folder)]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(report["steps"], serde_json::json!([]));
+    assert_eq!(report["catalogSaved"], false);
+
+    std::fs::write(&changed, support::pool(&[(64, 64, 28, 7, 0x1111), (64, 64, 28, 7, 0x3333)])).unwrap();
+    let (code, report, stderr) = run(&["reconcile", text(&folder), "--refresh"]);
+    assert_eq!(code, 0, "{stderr}");
+    let steps = report["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1, "{report:#}");
+    assert_eq!(steps[0]["state"], "changed");
+    assert_eq!(steps[0]["refresh"]["method"], "poolTables");
+    assert_eq!(steps[0]["refresh"]["changedEntries"].as_array().unwrap().len(), 1);
+    assert_eq!(report["catalogSaved"], true);
+
+    let (_, report, _) = run(&["reconcile", text(&folder)]);
+    assert_eq!(report["steps"], serde_json::json!([]), "{report:#}");
+    let (_, listed, _) = run(&["list", text(&saved), "--hash", "3333"]);
+    assert_eq!(listed.as_array().unwrap().len(), 1);
 }

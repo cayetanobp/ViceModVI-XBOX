@@ -172,13 +172,32 @@ pub fn build(files: &[PathBuf], options: BuildOptions, cancel: &Cancel) -> Resul
     Ok(catalog)
 }
 
+/// Catalog entries of a TTPF pool. They depend only on the ETPF tables.
+pub(crate) fn pool_assets(id: &str, index: &PoolIndex, report: &dyn Fn(IndexProgress), cancel: &Cancel) -> Result<Vec<Asset>> {
+    let total = index.info.textures.len();
+    let mut assets = Vec::with_capacity(total);
+    for (read, texture) in index.info.textures.iter().enumerate() {
+        if read % 1024 == 0 {
+            cancel.check()?;
+        }
+        let mut asset = Asset::new(format!("{id}:ttpf:{}", texture.index), id, "texture", texture.name.clone(), "alias", "RDS5/ETPF descriptor");
+        asset.index = Some(texture.index);
+        asset.native_key = key(Some(texture.asset_key));
+        assets.push(asset);
+        if (read + 1) % 128 == 0 || read + 1 == total {
+            report(IndexProgress::new("Indexing textures", (read + 1) as i64, total as i64, "entries"));
+        }
+    }
+    Ok(assets)
+}
+
 fn path_is_rpf(path: &str) -> bool {
     crate::util::extension(Path::new(path)) == ".rpf"
 }
 
 /// Reads one source: fingerprint, then its texture table or its models and
 /// dictionaries.
-fn build_source(
+pub(crate) fn build_source(
     path: &str,
     id: &str,
     inventory: Option<&Path>,
@@ -218,19 +237,7 @@ fn build_source(
     if format == "ttpf" {
         report(IndexProgress::new("Reading texture table", 0, 0, "entries"));
         let index = PoolIndex::read(file_path, cancel)?;
-        let total = index.info.textures.len();
-        for (read, texture) in index.info.textures.iter().enumerate() {
-            if read % 1024 == 0 {
-                cancel.check()?;
-            }
-            let mut asset = Asset::new(format!("{id}:ttpf:{}", texture.index), id, "texture", texture.name.clone(), "alias", "RDS5/ETPF descriptor");
-            asset.index = Some(texture.index);
-            asset.native_key = key(Some(texture.asset_key));
-            assets.push(asset);
-            if (read + 1) % 128 == 0 || read + 1 == total {
-                report(IndexProgress::new("Indexing textures", (read + 1) as i64, total as i64, "entries"));
-            }
-        }
+        assets = pool_assets(id, &index, &report, cancel)?;
         if use_cache {
             cache::store(&source, &assets);
         }
@@ -337,14 +344,20 @@ fn scan_rpf(source: &Source, assets: &mut Vec<Asset>, candidates: &[i64], report
         scan::recover_dictionaries(path, length, batch, cancel)
     })?;
     for entry in dictionaries.into_iter().flatten() {
-        let asset = locator(source, &entry, "dictionary");
-        let parent = asset.id.clone();
-        assets.push(asset);
-        for texture in &entry.content.textures {
-            assets.push(texture_child(source, &parent, texture, "RPF texture dictionary"));
-        }
+        assets.extend(dictionary_assets(source, &entry));
     }
     Ok(())
+}
+
+/// A recovered standalone dictionary and its textures.
+pub(crate) fn dictionary_assets(source: &Source, entry: &Recovered<dictionary::Dictionary>) -> Vec<Asset> {
+    let asset = locator(source, entry, "dictionary");
+    let parent = asset.id.clone();
+    let mut assets = vec![asset];
+    for texture in &entry.content.textures {
+        assets.push(texture_child(source, &parent, texture, "RPF texture dictionary"));
+    }
+    assets
 }
 
 /// Validates candidate batches in parallel and returns them in input order.

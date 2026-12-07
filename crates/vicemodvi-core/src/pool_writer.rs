@@ -8,6 +8,7 @@ use serde::Serialize;
 use crate::{
     catalog::{Asset, Catalog, Fingerprint, Source},
     files,
+    journal::{ChangeJournal, JournalEntry},
     native::{
         dds,
         pool::{PoolIndex, PoolInfo, PoolTexture},
@@ -34,6 +35,10 @@ pub struct PoolWriteResult {
     pub destination_bytes: i64,
     pub compatibility: String,
     pub conversion: TextureConversionPlan,
+    /// The changed entry and the copy's fingerprint, for
+    /// [`crate::journal::JournalStore::record`].
+    #[serde(skip)]
+    pub journal: ChangeJournal,
 }
 
 /// Plans the conversion of `dds` for the pool descriptor of `asset`.
@@ -165,6 +170,25 @@ pub fn copy(
         let mut current = source.open()?;
         source.fingerprint.check(source.path(), &mut current, true)?;
     }
+    let after = {
+        let mut written = std::fs::File::open(scratch.path())?;
+        Fingerprint::create(scratch.path(), &mut written, None, cancel)?
+    };
+    let journal = ChangeJournal {
+        version: crate::journal::VERSION,
+        format: "ttpf".into(),
+        before: source.fingerprint.clone(),
+        after,
+        // Re-encoded chunks change size and move every later chunk.
+        layout_preserved: false,
+        entries: vec![JournalEntry {
+            entry: ChangeJournal::entry_of(&source.id, &asset.id),
+            native_key: asset.native_key.clone(),
+            ranges: Vec::new(),
+            before_sha256: None,
+            after_sha256: None,
+        }],
+    };
     files::publish(scratch.path(), &output, overwrite_existing)?;
     let replaced_source = eq_ignore_case(&path_text(&output), &path_text(&full_path(source.path())?));
     if replaced_source {
@@ -187,5 +211,6 @@ pub fn copy(
         destination_bytes: result.destination_bytes,
         compatibility: "Pending platform and build verification".into(),
         conversion,
+        journal,
     })
 }

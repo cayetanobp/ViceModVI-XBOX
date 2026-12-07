@@ -112,11 +112,23 @@ impl Fingerprint {
         Ok(Self { length, sha256: sha, samples_sha256: samples, last_write_utc: stamp })
     }
 
+    /// Whether the full SHA-256 is recorded. A catalog refreshed from a
+    /// source's tables alone leaves it empty until a full verification.
+    pub fn has_full_hash(&self) -> bool {
+        !self.sha256.is_empty()
+    }
+
     /// Confirms that `file` still matches. A full check rehashes every byte;
     /// a quick check compares length, timestamp and sampled blocks. Returns
     /// the number of bytes read.
     pub fn check(&self, path: &Path, file: &mut File, full: bool) -> Result<i64> {
         let differs = || Error::invalid(format!("Source fingerprint differs: {}", path.display()));
+        if full && !self.has_full_hash() {
+            return Err(Error::invalid(format!(
+                "The full SHA-256 of {} is not recorded yet. Verify the source before using it here.",
+                path.display()
+            )));
+        }
         let length = file.metadata()?.len() as i64;
         if length != self.length || (!full && time::last_write_utc(path)? != self.last_write_utc) {
             return Err(differs());
@@ -150,7 +162,8 @@ pub(crate) fn hash_all(file: &mut File) -> Result<String> {
 }
 
 /// Hash of eight evenly spaced 4 KiB blocks, or of the whole file when small.
-fn sample(file: &mut File, length: i64) -> Result<(String, i64)> {
+/// Returns the hash and the number of bytes read.
+pub(crate) fn sample(file: &mut File, length: i64) -> Result<(String, i64)> {
     const COUNT: i64 = 8;
     const BLOCK: i64 = 4096;
     if length <= COUNT * BLOCK {
@@ -329,18 +342,34 @@ impl Catalog {
         Ok(catalog)
     }
 
-    /// Opens the catalog against the selected installation, even if it was moved.
+    /// Opens the catalog against the selected installation, even if it was
+    /// moved. Every source must still pass the quick fingerprint check; see
+    /// [`crate::reconcile`] for opening a folder whose sources changed.
     pub fn load_for_folder(path: &Path, folder: &Path, cancel: &Cancel) -> Result<Self> {
         let mut catalog = Self::load(path)?;
-        let Some(first) = catalog.sources.first() else {
-            return Ok(catalog);
+        catalog.relocate(folder, cancel)?;
+        for source in &catalog.sources {
+            cancel.check()?;
+            let mut file = File::open(source.path()).map_err(|error| {
+                Error::invalid(format!("Cannot open catalog source {}: {error}", source.path))
+            })?;
+            source.fingerprint.check(source.path(), &mut file, false)?;
+        }
+        Ok(catalog)
+    }
+
+    /// Rewrites source paths that lie outside `folder` to the same relative
+    /// path under it. Files are not opened.
+    pub fn relocate(&mut self, folder: &Path, cancel: &Cancel) -> Result<()> {
+        let Some(first) = self.sources.first() else {
+            return Ok(());
         };
         let old_root = first.path().ancestors().skip(1)
-            .find(|root| catalog.sources.iter().all(|source| source.path().starts_with(root)))
+            .find(|root| self.sources.iter().all(|source| source.path().starts_with(root)))
             .ok_or_else(|| Error::invalid("Catalog sources do not share an installation folder."))?
             .to_path_buf();
 
-        for source in &mut catalog.sources {
+        for source in &mut self.sources {
             cancel.check()?;
             let original = source.path();
             if original.starts_with(folder) {
@@ -353,14 +382,9 @@ impl Catalog {
             {
                 return Err(Error::invalid("Invalid relative path in the catalog."));
             }
-            let relocated = folder.join(relative);
-            let mut file = File::open(&relocated).map_err(|error| {
-                Error::invalid(format!("Cannot relocate catalog source {}: {error}", relocated.display()))
-            })?;
-            source.fingerprint.check(&relocated, &mut file, false)?;
-            source.path = path_text(&relocated);
+            source.path = path_text(&folder.join(relative));
         }
-        Ok(catalog)
+        Ok(())
     }
 
     pub fn save(&mut self, path: &Path, replace: bool) -> Result<()> {

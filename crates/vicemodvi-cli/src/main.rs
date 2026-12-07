@@ -11,8 +11,11 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use vicemodvi_core::{
     catalog::Catalog,
-    dds, files, manifests, obj, pool_writer, rpf_copy,
-    texture_conversion,
+    dds, files,
+    journal::{ChangeJournal, JournalStore},
+    manifests, obj, pool_writer,
+    reconcile::{self, Partial, SourceState, Verification},
+    rpf_copy, texture_conversion,
     texture_links::{self, TextureIndex},
     util::{eq_ignore_case, full_path, parse_number, path_text},
     xbox_assets::{self, BuildOptions},
@@ -21,6 +24,7 @@ use vicemodvi_core::{
 
 const USAGE: &str = "inventory-tsv LEONIDA_INDEX_JSON INVENTORY_TSV
 catalog CATALOG [--fresh] [--inventory INVENTORY_TSV] RPF_OR_TTPF_OR_FOLDER ...
+reconcile FOLDER [--refresh] [--verify] [--reindex]
 import-manifest CATALOG SOURCE_ID MANIFEST_JSON
 list CATALOG [--source TEXT] [--type TYPE] [--name TEXT] [--hash HEX] [--offset OFFSET]
 read CATALOG ASSET_ID OUTPUT [ALTERNATE_SOURCE]
@@ -65,6 +69,93 @@ fn path(value: &str) -> &Path {
     Path::new(value)
 }
 
+/// Prints a writer result with the path of its recorded change journal.
+fn print_with_journal(result: &impl Serialize, journal: &ChangeJournal) -> Result<()> {
+    let mut value = serde_json::to_value(result)?;
+    let recorded = JournalStore::local().map(|store| store.record(journal));
+    if let Value::Object(map) = &mut value {
+        let entry = match recorded {
+            Some(Ok(path)) => json!(path_text(&path)),
+            Some(Err(error)) => json!(format!("not recorded: {error}")),
+            None => Value::Null,
+        };
+        map.insert("changeJournal".into(), entry);
+    }
+    print(&value)
+}
+
+/// Checks FOLDER against its saved catalog. `--refresh` refreshes changed
+/// sources where the format allows a partial read, `--verify` hashes sources
+/// whose sampled check is uncertain in full, and `--reindex` indexes changed
+/// sources that cannot be refreshed and new files. The catalog is saved only
+/// when every requested step succeeds.
+fn reconcile_folder(folder: &Path, options: &[&str], cancel: &Cancel) -> Result<()> {
+    let folder = full_path(folder)?;
+    let saved = folder.join("vicemodvi-catalog.json");
+    let (catalog, report) = reconcile::open_folder(&saved, &folder, cancel)?;
+    let (refresh, verify, reindex) = (options.contains(&"--refresh"), options.contains(&"--verify"), options.contains(&"--reindex"));
+    let mut refreshes = Vec::new();
+    let mut steps = Vec::new();
+    let journals = JournalStore::local();
+    let mut taken = Vec::new();
+    for check in report.pending() {
+        let mut step = json!({ "path": check.path, "state": check.state });
+        let mut needs_reindex = check.state == SourceState::Added;
+        if verify && check.state == SourceState::Modified {
+            match reconcile::verify(&catalog, check, None, cancel)? {
+                Verification::Matches(done) => {
+                    step["verified"] = json!(done.detail);
+                    refreshes.push(*done);
+                    steps.push(step);
+                    continue;
+                }
+                Verification::Differs { detail, .. } => step["verified"] = json!(detail),
+            }
+        }
+        if (refresh || reindex) && matches!(check.state, SourceState::Changed | SourceState::Modified) {
+            match reconcile::refresh_partial(&catalog, check, journals.as_ref(), cancel)? {
+                Partial::Ready(done) => {
+                    step["refresh"] = serde_json::to_value(&done)?;
+                    refreshes.push(*done);
+                    steps.push(step);
+                    continue;
+                }
+                Partial::Unavailable(reason) => {
+                    step["partialUnavailable"] = json!(reason);
+                    needs_reindex = true;
+                }
+            }
+        }
+        if reindex && needs_reindex {
+            let id = match &check.source_id {
+                Some(id) => id.clone(),
+                None => {
+                    let id = reconcile::next_source_id(&catalog, &taken);
+                    taken.push(id.clone());
+                    id
+                }
+            };
+            let done = reconcile::reindex(&catalog, check, &id, true, None, cancel)?;
+            step["refresh"] = serde_json::to_value(&done)?;
+            refreshes.push(done);
+        }
+        steps.push(step);
+    }
+    let mut saved_catalog = false;
+    if !refreshes.is_empty() {
+        let mut updated = reconcile::apply(&catalog, &refreshes)?;
+        updated.save(&saved, true)?;
+        saved_catalog = true;
+    }
+    print(&json!({
+        "summary": report.summary(),
+        "bytesRead": report.bytes_read(),
+        "sources": report.sources,
+        "steps": steps,
+        "catalogSaved": saved_catalog,
+    }))
+}
+
 fn run(args: &[&str]) -> Result<Outcome> {
     let none = Cancel::none();
     match args {
@@ -98,6 +189,9 @@ fn run(args: &[&str]) -> Result<Outcome> {
                 *entry = json!(entry.as_i64().unwrap_or(0) + 1);
             }
             print(&Value::Object(counts))?;
+        }
+        ["reconcile", folder, options @ ..] if options.iter().all(|o| matches!(*o, "--refresh" | "--verify" | "--reindex")) => {
+            reconcile_folder(path(folder), options, &none)?;
         }
         ["import-manifest", file, source_id, manifest] => {
             let mut catalog = Catalog::load(path(file))?;
@@ -197,7 +291,7 @@ fn run(args: &[&str]) -> Result<Outcome> {
             if result.replaced_source {
                 catalog.save(path(file), true)?;
             }
-            print(&result)?;
+            print_with_journal(&result, &result.journal)?;
         }
         ["convert-for-ttpf", file, id, input, output, options @ ..] if matches!(options, [] | ["--resize"]) => {
             let catalog = Catalog::load(path(file))?;
@@ -210,7 +304,8 @@ fn run(args: &[&str]) -> Result<Outcome> {
         ["write-rpf-copy", file, id, input, output, options @ ..] if matches!(options, [] | ["--resize"]) => {
             let catalog = Catalog::load(path(file))?;
             let dds_bytes = texture_conversion::import(path(input))?;
-            print(&rpf_copy::copy(&catalog, catalog.get(id)?, &dds_bytes, path(output), options.len() == 1, &none)?)?;
+            let result = rpf_copy::copy(&catalog, catalog.get(id)?, &dds_bytes, path(output), options.len() == 1, &none)?;
+            print_with_journal(&result, &result.journal)?;
         }
         ["pool-profiles", file, source_id] => {
             let catalog = Catalog::load(path(file))?;

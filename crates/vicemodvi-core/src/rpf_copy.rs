@@ -13,8 +13,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    catalog::{ByteRange, Catalog},
+    catalog::{self, ByteRange, Catalog, Fingerprint},
     files,
+    journal::{ChangeJournal, JournalEntry},
+    time,
     pool_writer::ScratchPath,
     texture_conversion::{self, TextureConversionPlan, TextureShape},
     util::{full_path, hex_upper},
@@ -34,6 +36,9 @@ pub struct RpfCopyResult {
     pub verified_neighbor: Option<i32>,
     pub conversion: TextureConversionPlan,
     pub compatibility: String,
+    /// Entries and ranges this copy changed, for [`crate::journal::JournalStore::record`].
+    #[serde(skip)]
+    pub journal: ChangeJournal,
 }
 
 struct Patch {
@@ -114,18 +119,48 @@ pub fn copy(catalog: &Catalog, asset: &Asset, dds_bytes: &[u8], destination: &Pa
         if reopened_system != system || raw != staged.resource_data || payload(&actual)? != payload(&expected_dds)? || !neighbor_matches {
             return Err(Error::invalid("The reopened RPF9 failed dictionary or texture verification."));
         }
-        digest
+        let (samples, _) = catalog::sample(&mut reopened, input_length)?;
+        Fingerprint { length: input_length, sha256: digest, samples_sha256: samples, last_write_utc: time::last_write_utc(scratch.path())? }
+    };
+    let ranges: Vec<ByteRange> = patches.iter().map(|p| ByteRange::new(p.offset, p.packed.len() as i64)).collect();
+    let mut before = Sha256::new();
+    let mut after = Sha256::new();
+    for patch in &patches {
+        let mut original = vec![0u8; patch.packed.len()];
+        input.seek(SeekFrom::Start(patch.offset as u64))?;
+        input.read_exact(&mut original)?;
+        before.update(&original);
+        after.update(&patch.packed);
+    }
+    let journal = ChangeJournal {
+        version: crate::journal::VERSION,
+        format: "rpf9".into(),
+        before: source.fingerprint.clone(),
+        after: digest.clone(),
+        layout_preserved: true,
+        entries: if ranges.is_empty() {
+            Vec::new()
+        } else {
+            vec![JournalEntry {
+                entry: ChangeJournal::entry_of(&source.id, parent_id),
+                native_key: None,
+                ranges,
+                before_sha256: Some(hex_upper(&before.finalize())),
+                after_sha256: Some(hex_upper(&after.finalize())),
+            }]
+        },
     };
     files::publish(scratch.path(), &destination, false)?;
     Ok(RpfCopyResult {
         texture_id: asset.id.clone(),
         archive_bytes: input_length,
         original_sha256: source.fingerprint.sha256.clone(),
-        copy_sha256: digest,
+        copy_sha256: digest.sha256,
         rewritten_segments: patches.len() as i32,
         verified_neighbor: neighbor.map(|n| n.index),
         conversion: plan,
         compatibility: "Pending a test in the exact game build and platform".into(),
+        journal,
     })
 }
 

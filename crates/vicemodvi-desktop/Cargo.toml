@@ -19,3 +19,7 @@ eframe = "0.37"
 glam = "0.30"
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 rfd = "0.18"
+
+[dev-dependencies]
+flate2 = "1"
+tempfile = "3"

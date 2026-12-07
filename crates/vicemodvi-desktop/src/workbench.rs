@@ -14,6 +14,7 @@ use vicemodvi_core::{
     catalog::group_digits,
     dds, files,
     project::{ReplacementProject, StagedTexture},
+    reconcile::{self, Reconciliation},
     texture_conversion::{self, TextureShape, IMAGE_EXTENSIONS},
     texture_links::{self, LinkCandidate, MapRole, MaterialMap, TextureIndex},
     xbox_assets::{self, BuildOptions, TextureExport},
@@ -42,6 +43,8 @@ const WHITE_DIFFUSE: &str = "0000000082079169";
 /// Results of work started from the UI.
 enum Done {
     Workspace(Catalog, Option<PathBuf>),
+    /// A folder opened from its saved catalog, with the source check.
+    Reconciled { catalog: Catalog, folder: PathBuf, saved: PathBuf, report: Reconciliation },
     Staged { asset: usize, path: PathBuf, dds: Vec<u8> },
     Confirmed { asset: usize },
     Status(String),
@@ -166,6 +169,12 @@ pub struct Workbench {
     texture_views: HashMap<usize, TextureView>,
 
     busy: Option<Busy>,
+    /// Background refresh of individual sources; browsing continues.
+    refresh: Option<sources::RefreshJob>,
+    /// Folder check of the open workspace, when it came from a saved catalog.
+    sources: Option<sources::ReconcileState>,
+    show_sources: bool,
+    folder: Option<PathBuf>,
     status: String,
     close_after_opening: bool,
     closing: bool,
@@ -244,6 +253,10 @@ impl Workbench {
             diffuse_texture: None,
             texture_views: HashMap::new(),
             busy: None,
+            refresh: None,
+            sources: None,
+            show_sources: false,
+            folder: None,
             status: "Open a folder or an Xbox Series RPF or TTPF file.".into(),
             close_after_opening: false,
             closing: false,
@@ -270,7 +283,7 @@ impl Workbench {
     }
 
     fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
-        if self.busy.is_some() || !self.can_discard() {
+        if self.busy.is_some() || self.refresh.is_some() || !self.can_discard() {
             return;
         }
         let path = std::path::absolute(&path).unwrap_or(path);
@@ -287,7 +300,11 @@ impl Workbench {
             if folder {
                 let saved = path.join("vicemodvi-catalog.json");
                 if saved.is_file() {
-                    return Ok(Done::Workspace(Catalog::load_for_folder(&saved, &path, cancel)?, Some(path)));
+                    // Reuse the saved catalog: only sampled blocks of each
+                    // source are read. Changed sources are refreshed later,
+                    // one at a time, in the background.
+                    let (catalog, report) = reconcile::open_folder(&saved, &path, cancel)?;
+                    return Ok(Done::Reconciled { catalog, folder: path, saved, report });
                 }
             }
             let sources = if folder { xbox_assets::source_files(&path)? } else { vec![path.clone()] };
@@ -305,6 +322,9 @@ impl Workbench {
     }
 
     fn set_workspace(&mut self, catalog: Catalog, folder: Option<PathBuf>) {
+        self.sources = None;
+        self.show_sources = false;
+        self.folder = folder.clone();
         self.map_choices.clear();
         self.project = ReplacementProject::new();
         self.selected_asset = None;
@@ -428,6 +448,13 @@ impl Workbench {
         self.mesh = None;
         self.material = None;
         self.map_choice = None;
+        if let Some((name, state)) = asset.and_then(|a| self.awaiting_validation(a)) {
+            self.set_preview_textures(None, None);
+            let message = format!("{name}: {}. This entry waits until its source is refreshed or verified in Catalog sources.", state.label());
+            self.model_error = Some(message.clone());
+            self.status = message;
+            return;
+        }
         let inspected = asset.filter(|&asset| self.catalog.as_ref().is_some_and(|catalog| catalog.assets[asset].kind == "texture"));
         self.set_preview_textures(inspected, None);
         let (Some(asset), Some(catalog), Some(index)) = (asset, self.catalog.clone(), self.index.clone()) else { return };
@@ -441,6 +468,15 @@ impl Workbench {
                 Ok((model, maps))
             })));
         }
+    }
+
+    /// The source file name and state when `asset` belongs to a source
+    /// that changed since the catalog was saved.
+    fn awaiting_validation(&self, asset: usize) -> Option<(String, reconcile::SourceState)> {
+        let catalog = self.catalog.as_ref()?;
+        let entry = catalog.assets.get(asset)?;
+        let state = self.pending_state(&entry.source_id)?;
+        Some((file_name(&catalog.source_of(entry).ok()?.path), state))
     }
 
     fn model_loaded(&mut self, asset: usize, model: Model, maps: Vec<MaterialMap>) {
@@ -571,6 +607,9 @@ impl Workbench {
             active
         });
         for asset in [diffuse, inspected].into_iter().flatten() {
+            if self.awaiting_validation(asset).is_some() {
+                continue;
+            }
             if !self.texture_views.contains_key(&asset) {
                 self.reload_texture(asset, false);
             }
@@ -639,6 +678,16 @@ impl Workbench {
     fn confirm_replacement(&mut self, ctx: &egui::Context) {
         let (Some(asset), Some(catalog)) = (self.texture, self.catalog.clone()) else { return };
         let Some(stage) = self.project.find(&catalog.assets[asset]).cloned() else { return };
+        if let Ok(source) = catalog.source_of(&catalog.assets[asset]) {
+            if !source.fingerprint.has_full_hash() {
+                self.status = format!(
+                    "{} was refreshed from its tables. Verify its full SHA-256 in Catalog sources before saving a replacement.",
+                    file_name(&source.path)
+                );
+                self.show_sources = self.sources.is_some();
+                return;
+            }
+        }
         self.run(ctx, "Saving texture replacement…", move |cancel| {
             let entry = &catalog.assets[asset];
             let source = catalog.source_of(entry)?;
@@ -728,6 +777,7 @@ impl Workbench {
     // ----- Frame updates -------------------------------------------------
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.poll_refresh();
         if let Some(busy) = &self.busy {
             if let Some(progress) = &busy.progress {
                 if let Some((path, entry)) = progress.lock().ok().and_then(|p| p.clone()) {
@@ -807,6 +857,10 @@ impl Workbench {
     fn finish(&mut self, done: Done) {
         match done {
             Done::Workspace(catalog, folder) => self.set_workspace(catalog, folder),
+            Done::Reconciled { catalog, folder, saved, report } => {
+                self.set_workspace(catalog, Some(folder));
+                self.reconciled(saved, report);
+            }
             Done::Status(text) => self.status = text,
             Done::Confirmed { asset } => {
                 if let Some(catalog) = &self.catalog {
@@ -860,6 +914,10 @@ impl Workbench {
         }
         for view in self.texture_views.values() {
             view.cancel();
+        }
+        // A canceled refresh publishes nothing, so closing is safe.
+        if let Some(refresh) = &self.refresh {
+            refresh.cancel();
         }
         self.closing = true;
     }
@@ -962,8 +1020,9 @@ impl eframe::App for Workbench {
         self.poll(&ctx);
         self.handle_close(&ctx);
         let enabled = self.busy.is_none();
-        self.header(ui, &ctx, enabled);
+        self.header(ui, &ctx, enabled && self.refresh.is_none());
         self.status_bar(ui);
+        self.sources_window(&ctx);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::CANVAS).inner_margin(14)).show(ui, |ui| {
             ui.add_enabled_ui(enabled, |ui| {
                 self.assets_panel(ui, &ctx);
@@ -971,7 +1030,7 @@ impl eframe::App for Workbench {
                 self.preview_panel(ui, frame);
             });
         });
-        if self.busy.is_some() || self.model_job.is_some()
+        if self.busy.is_some() || self.refresh.is_some() || self.model_job.is_some()
             || self.texture_views.values().any(|view| matches!(view, TextureView::Loading { .. }))
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1028,9 +1087,14 @@ impl Workbench {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("©").color(theme::MUTED));
                         ui.hyperlink_to("ViceModVI-XBOX", REPOSITORY);
+                        if self.sources.is_some() {
+                            ui.add_space(12.0);
+                            self.sources_button(ui);
+                        }
                     });
                 });
-                if let Some(progress) = self.busy.as_ref().and_then(|b| b.progress.as_ref()) {
+                let progress = self.busy.as_ref().and_then(|b| b.progress.as_ref()).or(self.refresh.as_ref().map(|r| &r.progress));
+                if let Some(progress) = progress {
                     let entry = progress.lock().ok().and_then(|p| p.clone());
                     columns[2].with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let bar = match entry {
@@ -1105,8 +1169,12 @@ impl Workbench {
                 }
                 let name = ui.painter().layout_job(line(&asset.name, 13.0, theme::INK, width - 8.0, None));
                 ui.painter().galley(rect.min + egui::vec2(4.0, 4.0), name, theme::INK);
-                let summary = ui.painter().layout_job(line(&row.summary, 11.0, theme::MUTED, width - 8.0, None));
-                ui.painter().galley(rect.min + egui::vec2(4.0, 22.0), summary, theme::MUTED);
+                let (summary, color) = match self.pending_state(&asset.source_id) {
+                    Some(state) => (format!("Awaiting validation: {} · {}", state.label(), row.summary), theme::LINK),
+                    None => (row.summary.clone(), theme::MUTED),
+                };
+                let summary = ui.painter().layout_job(line(&summary, 11.0, color, width - 8.0, None));
+                ui.painter().galley(rect.min + egui::vec2(4.0, 22.0), summary, color);
                 let response = response.on_hover_text(format!("{}\n{}", asset.name, row.source_path));
                 if response.clicked() {
                     click = Some((position, ui.input(|i| i.modifiers)));
@@ -1439,5 +1507,6 @@ fn draw_node(ui: &mut egui::Ui, node: &Node, selected: Option<usize>, force_open
         });
 }
 
+mod sources;
 #[cfg(test)]
 mod tests;
